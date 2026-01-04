@@ -1,0 +1,104 @@
+version: "3.8"
+
+services:
+  # =============================================================================
+  # POSTGRES - Primary database for users, documents, audit logs
+  # =============================================================================
+  postgres:
+    image: postgres:16-alpine
+    container_name: docadviser-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-docadviser}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}
+      POSTGRES_DB: ${POSTGRES_DB:-docadviser}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-docadviser}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # =============================================================================
+  # QDRANT - Vector database for document embeddings
+  # =============================================================================
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: docadviser-qdrant
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    environment:
+      QDRANT__SERVICE__GRPC_PORT: 6334
+
+  # =============================================================================
+  # OLLAMA - Local-first LLM (no cloud costs by default)
+  # =============================================================================
+  ollama:
+    image: ollama/ollama:latest
+    container_name: docadviser-ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    # Remove GPU section if no NVIDIA GPU available
+
+  # =============================================================================
+  # .NET 8 API - Auth, business logic, metrics, approvals
+  # =============================================================================
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: docadviser-api
+    ports:
+      - "5000:8080"
+    environment:
+      - ASPNETCORE_ENVIRONMENT=Development
+      - ConnectionStrings__DefaultConnection=Host=postgres;Database=${POSTGRES_DB:-docadviser};Username=${POSTGRES_USER:-docadviser};Password=${POSTGRES_PASSWORD:-changeme}
+      - AiService__BaseUrl=http://ai_service:8001
+      - Jwt__Secret=${JWT_SECRET:-your-256-bit-secret-change-in-production}
+      - Jwt__Issuer=${JWT_ISSUER:-docadviser}
+      - Jwt__Audience=${JWT_AUDIENCE:-docadviser-users}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      ai_service:
+        condition: service_started
+
+  # =============================================================================
+  # PYTHON FASTAPI - RAG, embeddings, chunking, guardrails
+  # =============================================================================
+  ai_service:
+    build:
+      context: ./ai_service
+      dockerfile: Dockerfile
+    container_name: docadviser-ai
+    ports:
+      - "8001:8001"
+    environment:
+      - QDRANT_HOST=qdrant
+      - QDRANT_PORT=6333
+      - OLLAMA_HOST=http://ollama:11434
+      - DEFAULT_MODEL=${DEFAULT_MODEL:-llama3.2}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+    depends_on:
+      - qdrant
+      - ollama
+
+volumes:
+  postgres_data:
+  qdrant_data:
+  ollama_data:
